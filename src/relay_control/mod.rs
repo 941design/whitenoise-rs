@@ -617,6 +617,18 @@ impl RelayControlPlane {
     }
 
     #[perf_instrument("relay")]
+    pub(crate) async fn publish_deletion_with_tags(
+        &self,
+        tags: &[nostr_sdk::Tag],
+        relays: &[RelayUrl],
+        signer: Arc<dyn nostr_sdk::NostrSigner>,
+    ) -> NostrResult<nostr_sdk::prelude::Output<nostr_sdk::EventId>> {
+        self.ephemeral
+            .publish_deletion_with_tags(tags, relays, signer)
+            .await
+    }
+
+    #[perf_instrument("relay")]
     pub(crate) async fn snapshot(&self) -> RelayControlStateSnapshot {
         let discovery = self.discovery.snapshot().await;
         let ephemeral = self.ephemeral.snapshot().await;

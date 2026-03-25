@@ -348,8 +348,9 @@ async fn delete_outdated_packages(
 
 #[cfg(test)]
 mod tests {
+    use mdk_core::key_packages::MLS_KEY_PACKAGE_KIND;
     use nostr_sdk::{
-        Client, EventBuilder, EventId, FromBech32, Keys, Kind, SecretKey, Tag, TagKind,
+        Client, EventBuilder, EventId, FromBech32, Keys, SecretKey, Tag, TagKind,
     };
 
     use super::*;
@@ -363,7 +364,7 @@ mod tests {
         account: &crate::whitenoise::accounts::Account,
         relays: &[Relay],
     ) -> Result<EventId, crate::whitenoise::error::WhitenoiseError> {
-        let (encoded_key_package, tags, _hash_ref) =
+        let (encoded_key_package, tags, _hash_ref, _d_tag) =
             whitenoise.encoded_key_package(account, relays).await?;
 
         let nsec = whitenoise.export_account_nsec(account).await?;
@@ -377,7 +378,7 @@ mod tests {
             .filter(|tag| tag.kind() != TagKind::Custom("encoding".into()))
             .collect();
 
-        let event = EventBuilder::new(Kind::MlsKeyPackage, &encoded_key_package)
+        let event = EventBuilder::new(MLS_KEY_PACKAGE_KIND, &encoded_key_package)
             .tags(tags_without_encoding)
             .sign_with_keys(&keys)
             .map_err(|e| WhitenoiseError::Other(e.into()))?;
@@ -533,13 +534,13 @@ mod tests {
 
         // Create an event with a timestamp 31 days in the past
         let old_timestamp = nostr_sdk::Timestamp::now() - Duration::from_secs(31 * 24 * 60 * 60);
-        let old_event = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::MlsKeyPackage, "old")
+        let old_event = nostr_sdk::EventBuilder::new(MLS_KEY_PACKAGE_KIND, "old")
             .custom_created_at(old_timestamp)
             .sign_with_keys(&keys)
             .unwrap();
 
         // Create an event with a fresh timestamp
-        let fresh_event = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::MlsKeyPackage, "fresh")
+        let fresh_event = nostr_sdk::EventBuilder::new(MLS_KEY_PACKAGE_KIND, "fresh")
             .sign_with_keys(&keys)
             .unwrap();
 
@@ -554,10 +555,10 @@ mod tests {
     fn test_find_expired_packages_returns_empty_when_all_fresh() {
         let keys = nostr_sdk::Keys::generate();
 
-        let fresh1 = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::MlsKeyPackage, "fresh1")
+        let fresh1 = nostr_sdk::EventBuilder::new(MLS_KEY_PACKAGE_KIND, "fresh1")
             .sign_with_keys(&keys)
             .unwrap();
-        let fresh2 = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::MlsKeyPackage, "fresh2")
+        let fresh2 = nostr_sdk::EventBuilder::new(MLS_KEY_PACKAGE_KIND, "fresh2")
             .sign_with_keys(&keys)
             .unwrap();
 

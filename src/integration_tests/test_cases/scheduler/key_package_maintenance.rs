@@ -157,7 +157,7 @@ async fn publish_backdated_key_package(
     days_old: u64,
 ) -> Result<EventId, WhitenoiseError> {
     // Get the encoded key package and tags
-    let (encoded_key_package, tags, _hash_ref) = context
+    let (encoded_key_package, tags, _hash_ref, _d_tag) = context
         .whitenoise
         .encoded_key_package(account, relays)
         .await?;
@@ -171,7 +171,7 @@ async fn publish_backdated_key_package(
     let backdated = Timestamp::now() - Duration::from_secs(days_old * 24 * 60 * 60);
 
     // Build and sign the event with custom timestamp
-    let event = EventBuilder::new(Kind::MlsKeyPackage, &encoded_key_package)
+    let event = EventBuilder::new(mdk_core::key_packages::MLS_KEY_PACKAGE_KIND, &encoded_key_package)
         .tags(tags.to_vec())
         .custom_created_at(backdated)
         .sign_with_keys(&keys)

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
+use mdk_core::key_packages::{MLS_KEY_PACKAGE_KIND, MLS_KEY_PACKAGE_KIND_LEGACY};
 use nostr_sdk::prelude::*;
 
 use crate::perf_instrument;
@@ -51,9 +52,9 @@ pub(crate) fn validate_marmot_key_package_tags(
     event: &Event,
     expected_ciphersuite: &str,
 ) -> Result<()> {
-    if event.kind != Kind::MlsKeyPackage {
+    if event.kind != MLS_KEY_PACKAGE_KIND && event.kind != MLS_KEY_PACKAGE_KIND_LEGACY {
         return Err(WhitenoiseError::InvalidEventKind {
-            expected: Kind::MlsKeyPackage.to_string(),
+            expected: MLS_KEY_PACKAGE_KIND.to_string(),
             got: event.kind.to_string(),
         });
     }
@@ -136,7 +137,7 @@ pub(crate) fn filter_key_package_events_for_account(
     let mut dropped_wrong_author = 0;
 
     for event in events {
-        if event.kind != Kind::MlsKeyPackage {
+        if event.kind != MLS_KEY_PACKAGE_KIND && event.kind != MLS_KEY_PACKAGE_KIND_LEGACY {
             dropped_wrong_kind += 1;
             continue;
         }
@@ -201,19 +202,38 @@ impl Whitenoise {
 
     /// Helper method to create and encode a key package for the given account.
     ///
-    /// Returns `(encoded_content, tags, hash_ref_bytes)` where `hash_ref_bytes`
-    /// is the serialized hash_ref of the key package for lifecycle tracking.
+    /// Returns `(encoded_content, tags, hash_ref_bytes, d_tag)` where `hash_ref_bytes`
+    /// is the serialized hash_ref of the key package for lifecycle tracking and `d_tag`
+    /// is the addressable identifier for NIP-33 relay replacement.
     #[perf_instrument("key_packages")]
     pub(crate) async fn encoded_key_package(
         &self,
         account: &Account,
         key_package_relays: &[Relay],
-    ) -> Result<(String, Vec<Tag>, Vec<u8>)> {
+    ) -> Result<(String, Vec<Tag>, Vec<u8>, String)> {
+        self.encoded_key_package_with_d_tag(account, key_package_relays, None)
+            .await
+    }
+
+    /// Like [`Self::encoded_key_package`], but allows passing an explicit `d_tag`
+    /// to reuse a previous addressable slot (for rotation).
+    #[perf_instrument("key_packages")]
+    pub(crate) async fn encoded_key_package_with_d_tag(
+        &self,
+        account: &Account,
+        key_package_relays: &[Relay],
+        d_tag: Option<&str>,
+    ) -> Result<(String, Vec<Tag>, Vec<u8>, String)> {
         let mdk = self.create_mdk_for_account(account.pubkey)?;
 
         let key_package_relay_urls = Relay::urls(key_package_relays);
         let result = mdk
-            .create_key_package_for_event(&account.pubkey, key_package_relay_urls)
+            .create_key_package_for_event_with_options(
+                &account.pubkey,
+                key_package_relay_urls,
+                false,
+                d_tag,
+            )
             .map_err(|e| WhitenoiseError::Configuration(format!("NostrMls error: {}", e)))?;
 
         Ok(result)
@@ -233,9 +253,20 @@ impl Whitenoise {
             return Err(WhitenoiseError::AccountMissingKeyPackageRelays);
         }
 
-        // Create the key package once — retries below only re-publish the same payload
-        let (encoded_key_package, tags, hash_ref) =
-            self.encoded_key_package(account, &relays).await?;
+        // Create the key package once — retries below only re-publish the same payload.
+        // Reuse an existing d_tag from the database so relays replace the old event.
+        let existing_d_tag =
+            PublishedKeyPackage::find_latest_d_tag(&account.pubkey, &self.database)
+                .await
+                .ok()
+                .flatten();
+        let (encoded_key_package, tags, hash_ref, d_tag) = self
+            .encoded_key_package_with_d_tag(
+                account,
+                &relays,
+                existing_d_tag.as_deref(),
+            )
+            .await?;
         let relay_urls = Relay::urls(&relays);
         let signer = self.get_signer_for_account(account)?;
 
@@ -264,7 +295,7 @@ impl Whitenoise {
                 .await
             {
                 Ok(event_id) => {
-                    self.track_published_key_package(account, &hash_ref, &event_id)
+                    self.track_published_key_package(account, &hash_ref, &event_id, &d_tag)
                         .await;
                     return Ok(());
                 }
@@ -303,8 +334,14 @@ impl Whitenoise {
             return Err(WhitenoiseError::AccountMissingKeyPackageRelays);
         }
 
-        let (encoded_key_package, tags, hash_ref) =
-            self.encoded_key_package(account, &relays).await?;
+        let existing_d_tag =
+            PublishedKeyPackage::find_latest_d_tag(&account.pubkey, &self.database)
+                .await
+                .ok()
+                .flatten();
+        let (encoded_key_package, tags, hash_ref, d_tag) = self
+            .encoded_key_package_with_d_tag(account, &relays, existing_d_tag.as_deref())
+            .await?;
         let relay_urls = Relay::urls(&relays);
         let event_id = self
             .publish_key_package_to_relays(
@@ -314,7 +351,7 @@ impl Whitenoise {
                 std::sync::Arc::new(signer),
             )
             .await?;
-        self.track_published_key_package(account, &hash_ref, &event_id)
+        self.track_published_key_package(account, &hash_ref, &event_id, &d_tag)
             .await;
         Ok(())
     }
@@ -330,14 +367,20 @@ impl Whitenoise {
         account: &Account,
         relays: &[Relay],
     ) -> Result<()> {
-        let (encoded_key_package, tags, hash_ref) =
-            self.encoded_key_package(account, relays).await?;
+        let existing_d_tag =
+            PublishedKeyPackage::find_latest_d_tag(&account.pubkey, &self.database)
+                .await
+                .ok()
+                .flatten();
+        let (encoded_key_package, tags, hash_ref, d_tag) = self
+            .encoded_key_package_with_d_tag(account, relays, existing_d_tag.as_deref())
+            .await?;
         let relay_urls = Relay::urls(relays);
         let signer = self.get_signer_for_account(account)?;
         let event_id = self
             .publish_key_package_to_relays(&encoded_key_package, &relay_urls, &tags, signer)
             .await?;
-        self.track_published_key_package(account, &hash_ref, &event_id)
+        self.track_published_key_package(account, &hash_ref, &event_id, &d_tag)
             .await;
         Ok(())
     }
@@ -357,8 +400,14 @@ impl Whitenoise {
         account: &Account,
         relays: &[Relay],
     ) -> Result<()> {
-        let (encoded_key_package, tags, hash_ref) =
-            self.encoded_key_package(account, relays).await?;
+        let existing_d_tag =
+            PublishedKeyPackage::find_latest_d_tag(&account.pubkey, &self.database)
+                .await
+                .ok()
+                .flatten();
+        let (encoded_key_package, tags, hash_ref, d_tag) = self
+            .encoded_key_package_with_d_tag(account, relays, existing_d_tag.as_deref())
+            .await?;
         let relay_urls = Relay::urls(relays);
         let signer = self.get_signer_for_account(account)?;
 
@@ -381,7 +430,7 @@ impl Whitenoise {
                     .await
                 {
                     Ok(event_id) => {
-                        wn.track_published_key_package(&account, &hash_ref, &event_id)
+                        wn.track_published_key_package(&account, &hash_ref, &event_id, &d_tag)
                             .await;
                     }
                     Err(e) => {
@@ -400,7 +449,7 @@ impl Whitenoise {
                 .await
             {
                 Ok(event_id) => {
-                    self.track_published_key_package(account, &hash_ref, &event_id)
+                    self.track_published_key_package(account, &hash_ref, &event_id, &d_tag)
                         .await;
                 }
                 Err(e) => {
@@ -456,11 +505,13 @@ impl Whitenoise {
         account: &Account,
         hash_ref: &[u8],
         event_id: &EventId,
+        d_tag: &str,
     ) {
         if let Err(e) = PublishedKeyPackage::create(
             &account.pubkey,
             hash_ref,
             &event_id.to_hex(),
+            Some(d_tag),
             &self.database,
         )
         .await
@@ -626,7 +677,7 @@ impl Whitenoise {
         }
 
         let key_package_filter = Filter::new()
-            .kind(Kind::MlsKeyPackage)
+            .kinds([MLS_KEY_PACKAGE_KIND, MLS_KEY_PACKAGE_KIND_LEGACY])
             .author(account.pubkey);
 
         let fetched = self
@@ -885,8 +936,17 @@ impl Whitenoise {
                 );
             }
 
+            // Pass full events on first attempt for coordinate-based deletion;
+            // retries only have pending IDs and fall back to ID-only deletion.
+            let events_for_deletion = if attempt == 0 {
+                &key_package_events[..]
+            } else {
+                &[]
+            };
+
             self.publish_key_package_deletion_with_signer(
                 &pending_ids,
+                events_for_deletion,
                 &relay_urls,
                 signer.clone(),
                 "",
@@ -990,15 +1050,31 @@ impl Whitenoise {
     async fn publish_key_package_deletion_with_signer(
         &self,
         event_ids: &[EventId],
+        key_package_events: &[Event],
         relay_urls: &[RelayUrl],
         signer: std::sync::Arc<dyn NostrSigner>,
         context: &str,
     ) -> Result<()> {
-        match self
-            .relay_control
-            .publish_batch_event_deletion_with_signer(event_ids, relay_urls, signer)
-            .await
-        {
+        // Use MDK's create_delete_key_package_tags for coordinate-based deletion
+        // when we have the full events (includes `a` tags for addressable events).
+        // Fall back to ID-only deletion when we only have event IDs.
+        let deletion_tags = if !key_package_events.is_empty() {
+            mdk_core::key_packages::create_delete_key_package_tags(key_package_events).ok()
+        } else {
+            None
+        };
+
+        let result = if let Some(tags) = deletion_tags {
+            self.relay_control
+                .publish_deletion_with_tags(&tags, relay_urls, signer)
+                .await
+        } else {
+            self.relay_control
+                .publish_batch_event_deletion_with_signer(event_ids, relay_urls, signer)
+                .await
+        };
+
+        match result {
             Ok(result) => {
                 if result.success.is_empty() {
                     tracing::error!(
@@ -1027,6 +1103,35 @@ impl Whitenoise {
                 Err(e.into())
             }
         }
+    }
+
+    /// Fetches the best key package for a user using MDK selection logic.
+    ///
+    /// Uses `select_best_key_package` which prefers non-last-resort candidates,
+    /// newest `created_at`, and tiebreaks by smallest event ID.
+    #[perf_instrument("key_packages")]
+    pub(crate) async fn fetch_best_key_package_for_user(
+        &self,
+        account: &Account,
+        user_pubkey: PublicKey,
+        relay_urls: &[RelayUrl],
+    ) -> Result<Option<Event>> {
+        let filter = Filter::new()
+            .kinds([MLS_KEY_PACKAGE_KIND, MLS_KEY_PACKAGE_KIND_LEGACY])
+            .author(user_pubkey);
+        let fetched = self
+            .relay_control
+            .ephemeral()
+            .fetch_events_from(relay_urls, filter)
+            .await?;
+        let events: Vec<Event> = fetched.into_iter().collect();
+
+        if events.is_empty() {
+            return Ok(None);
+        }
+
+        let mdk = self.create_mdk_for_account(account.pubkey)?;
+        Ok(mdk.select_best_key_package(&events).cloned())
     }
 
     /// Looks up a published key package record by account and event ID.

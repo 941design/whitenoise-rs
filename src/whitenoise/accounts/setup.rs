@@ -1325,7 +1325,7 @@ mod tests {
 
         // Use a valid 64-char hex string as event_id
         let event_hex = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
-        PublishedKeyPackage::create(&account.pubkey, &[1, 2, 3], event_hex, &whitenoise.database)
+        PublishedKeyPackage::create(&account.pubkey, &[1, 2, 3], event_hex, None, &whitenoise.database)
             .await
             .unwrap();
 
@@ -1344,7 +1344,7 @@ mod tests {
         account.save(&whitenoise.database).await.unwrap();
 
         let event_hex = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
-        PublishedKeyPackage::create(&account.pubkey, &[1, 2, 3], event_hex, &whitenoise.database)
+        PublishedKeyPackage::create(&account.pubkey, &[1, 2, 3], event_hex, None, &whitenoise.database)
             .await
             .unwrap();
 

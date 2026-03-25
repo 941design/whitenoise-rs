@@ -588,8 +588,7 @@ impl Whitenoise {
             }
             let relays_to_use_urls = Relay::urls(&relays_to_use);
             let some_event = self
-                .relay_control
-                .fetch_user_key_package(*pk, &relays_to_use_urls)
+                .fetch_best_key_package_for_user(account, *pk, &relays_to_use_urls)
                 .await?;
             let event = some_event.ok_or(WhitenoiseError::MdkCoreError(
                 mdk_core::Error::KeyPackage("Does not exist".to_owned()),

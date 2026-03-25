@@ -367,10 +367,11 @@ mod tests {
                 event.pubkey, account.pubkey,
                 "Key package should be authored by the account's public key"
             );
-            assert_eq!(
-                event.kind,
-                Kind::MlsKeyPackage,
-                "Event should be a key package (kind 443)"
+            assert!(
+                event.kind == mdk_core::key_packages::MLS_KEY_PACKAGE_KIND
+                    || event.kind == mdk_core::key_packages::MLS_KEY_PACKAGE_KIND_LEGACY,
+                "Event should be a key package (kind 30443 or legacy 443), got: {}",
+                event.kind
             );
         }
     }

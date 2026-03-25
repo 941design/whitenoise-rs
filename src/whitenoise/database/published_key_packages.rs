@@ -15,6 +15,7 @@ pub struct PublishedKeyPackage {
     pub account_pubkey: String,
     pub key_package_hash_ref: Vec<u8>,
     pub event_id: String,
+    pub d_tag: Option<String>,
     pub consumed_at: Option<i64>,
     pub key_material_deleted: bool,
     pub created_at: i64,
@@ -26,6 +27,7 @@ struct PublishedKeyPackageRow {
     account_pubkey: String,
     key_package_hash_ref: Vec<u8>,
     event_id: String,
+    d_tag: Option<String>,
     consumed_at: Option<i64>,
     key_material_deleted: bool,
     created_at: i64,
@@ -45,6 +47,7 @@ where
         let account_pubkey: String = row.try_get("account_pubkey")?;
         let key_package_hash_ref: Vec<u8> = row.try_get("key_package_hash_ref")?;
         let event_id: String = row.try_get("event_id")?;
+        let d_tag: Option<String> = row.try_get("d_tag")?;
         let consumed_at: Option<i64> = row.try_get("consumed_at")?;
         let key_material_deleted: bool = row.try_get("key_material_deleted")?;
         let created_at: i64 = row.try_get("created_at")?;
@@ -54,6 +57,7 @@ where
             account_pubkey,
             key_package_hash_ref,
             event_id,
+            d_tag,
             consumed_at,
             key_material_deleted,
             created_at,
@@ -68,6 +72,7 @@ impl From<PublishedKeyPackageRow> for PublishedKeyPackage {
             account_pubkey: row.account_pubkey,
             key_package_hash_ref: row.key_package_hash_ref,
             event_id: row.event_id,
+            d_tag: row.d_tag,
             consumed_at: row.consumed_at,
             key_material_deleted: row.key_material_deleted,
             created_at: row.created_at,
@@ -86,15 +91,17 @@ impl PublishedKeyPackage {
         account_pubkey: &PublicKey,
         hash_ref: &[u8],
         event_id: &str,
+        d_tag: Option<&str>,
         database: &Database,
     ) -> Result<(), DatabaseError> {
         sqlx::query(
-            "INSERT OR IGNORE INTO published_key_packages (account_pubkey, key_package_hash_ref, event_id)
-             VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO published_key_packages (account_pubkey, key_package_hash_ref, event_id, d_tag)
+             VALUES (?, ?, ?, ?)",
         )
         .bind(account_pubkey.to_hex())
         .bind(hash_ref)
         .bind(event_id)
+        .bind(d_tag)
         .execute(&database.pool)
         .await?;
 
@@ -118,7 +125,7 @@ impl PublishedKeyPackage {
         database: &Database,
     ) -> Result<Option<Self>, DatabaseError> {
         let row = sqlx::query_as::<_, PublishedKeyPackageRow>(
-            "SELECT id, account_pubkey, key_package_hash_ref, event_id, consumed_at, key_material_deleted, created_at
+            "SELECT id, account_pubkey, key_package_hash_ref, event_id, d_tag, consumed_at, key_material_deleted, created_at
              FROM published_key_packages
              WHERE account_pubkey = ? AND event_id = ?",
         )
@@ -170,7 +177,7 @@ impl PublishedKeyPackage {
         database: &Database,
     ) -> Result<Vec<Self>, DatabaseError> {
         let rows = sqlx::query_as::<_, PublishedKeyPackageRow>(
-            "SELECT id, account_pubkey, key_package_hash_ref, event_id, consumed_at, key_material_deleted, created_at
+            "SELECT id, account_pubkey, key_package_hash_ref, event_id, d_tag, consumed_at, key_material_deleted, created_at
              FROM published_key_packages
              WHERE account_pubkey = ?
                AND consumed_at IS NOT NULL
@@ -207,6 +214,28 @@ impl PublishedKeyPackage {
             .await?;
         Ok(())
     }
+
+    /// Returns the most recently stored `d_tag` for an account.
+    ///
+    /// Used during key package rotation to reuse the same `d` value,
+    /// enabling relay-side addressable replacement (NIP-33).
+    #[perf_instrument("db::published_key_packages")]
+    pub(crate) async fn find_latest_d_tag(
+        account_pubkey: &PublicKey,
+        database: &Database,
+    ) -> Result<Option<String>, DatabaseError> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT d_tag FROM published_key_packages
+             WHERE account_pubkey = ? AND d_tag IS NOT NULL
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(account_pubkey.to_hex())
+        .fetch_optional(&database.pool)
+        .await?;
+
+        Ok(row.and_then(|(d_tag,)| d_tag))
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +258,7 @@ mod tests {
                 account_pubkey TEXT NOT NULL,
                 key_package_hash_ref BLOB NOT NULL,
                 event_id TEXT NOT NULL,
+                d_tag TEXT,
                 consumed_at INTEGER,
                 key_material_deleted INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -253,7 +283,7 @@ mod tests {
         let hash_ref = vec![1, 2, 3, 4, 5];
         let event_id = "abc123";
 
-        let result = PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, &db).await;
+        let result = PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, None, &db).await;
         assert!(result.is_ok());
 
         let count: (i64,) =
@@ -273,11 +303,11 @@ mod tests {
         let hash_ref = vec![1, 2, 3, 4, 5];
         let event_id = "abc123";
 
-        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, None, &db)
             .await
             .unwrap();
         // Second insert with same event_id should be ignored (INSERT OR IGNORE)
-        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, None, &db)
             .await
             .unwrap();
 
@@ -309,7 +339,7 @@ mod tests {
         let hash_ref = vec![1, 2, 3];
         let event_id = "known_event";
 
-        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &hash_ref, event_id, Some("test-d-tag"), &db)
             .await
             .unwrap();
 
@@ -321,6 +351,7 @@ mod tests {
         let pkg = result.unwrap();
         assert_eq!(pkg.key_package_hash_ref, hash_ref);
         assert_eq!(pkg.event_id, event_id);
+        assert_eq!(pkg.d_tag.as_deref(), Some("test-d-tag"));
         assert!(pkg.consumed_at.is_none());
         assert!(!pkg.key_material_deleted);
     }
@@ -331,7 +362,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
         let event_id = "consume_test";
 
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, None, &db)
             .await
             .unwrap();
 
@@ -364,7 +395,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
         let event_id = "burst_test";
 
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, None, &db)
             .await
             .unwrap();
 
@@ -396,7 +427,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
         let event_id = "deleted_test";
 
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, None, &db)
             .await
             .unwrap();
         PublishedKeyPackage::mark_consumed(&pubkey, event_id, &db)
@@ -425,7 +456,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
 
         // Insert a consumed KP with recent timestamp
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], "recent", &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], "recent", None, &db)
             .await
             .unwrap();
         PublishedKeyPackage::mark_consumed(&pubkey, "recent", &db)
@@ -484,7 +515,7 @@ mod tests {
         .unwrap();
 
         // One recently consumed KP (blocks all cleanup for this account)
-        PublishedKeyPackage::create(&pubkey, &[4, 5, 6], "recent_event", &db)
+        PublishedKeyPackage::create(&pubkey, &[4, 5, 6], "recent_event", None, &db)
             .await
             .unwrap();
         PublishedKeyPackage::mark_consumed(&pubkey, "recent_event", &db)
@@ -506,7 +537,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
         let event_id = "delete_test";
 
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], event_id, None, &db)
             .await
             .unwrap();
 
@@ -546,7 +577,7 @@ mod tests {
         .unwrap();
 
         // Insert recently consumed KP for account 2
-        PublishedKeyPackage::create(&pubkey2, &[4, 5, 6], "event_b1", &db)
+        PublishedKeyPackage::create(&pubkey2, &[4, 5, 6], "event_b1", None, &db)
             .await
             .unwrap();
         PublishedKeyPackage::mark_consumed(&pubkey2, "event_b1", &db)
@@ -581,7 +612,7 @@ mod tests {
         let pubkey = Keys::generate().public_key();
 
         // Insert a published but unconsumed KP
-        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], "unconsumed", &db)
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], "unconsumed", None, &db)
             .await
             .unwrap();
 
@@ -592,5 +623,35 @@ mod tests {
             eligible.is_empty(),
             "Unconsumed packages should never be eligible for cleanup"
         );
+    }
+
+    #[tokio::test]
+    async fn test_find_latest_d_tag_returns_most_recent() {
+        let db = setup_test_db().await;
+        let pubkey = Keys::generate().public_key();
+
+        // No d_tag stored yet
+        let d_tag = PublishedKeyPackage::find_latest_d_tag(&pubkey, &db)
+            .await
+            .unwrap();
+        assert!(d_tag.is_none());
+
+        // Insert a KP without d_tag
+        PublishedKeyPackage::create(&pubkey, &[1, 2, 3], "event1", None, &db)
+            .await
+            .unwrap();
+        let d_tag = PublishedKeyPackage::find_latest_d_tag(&pubkey, &db)
+            .await
+            .unwrap();
+        assert!(d_tag.is_none(), "Should be None when no d_tag stored");
+
+        // Insert a KP with d_tag
+        PublishedKeyPackage::create(&pubkey, &[4, 5, 6], "event2", Some("my-slot"), &db)
+            .await
+            .unwrap();
+        let d_tag = PublishedKeyPackage::find_latest_d_tag(&pubkey, &db)
+            .await
+            .unwrap();
+        assert_eq!(d_tag.as_deref(), Some("my-slot"));
     }
 }

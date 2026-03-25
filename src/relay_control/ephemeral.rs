@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use mdk_core::key_packages::{MLS_KEY_PACKAGE_KIND, MLS_KEY_PACKAGE_KIND_LEGACY};
 use mdk_core::prelude::GroupId;
 use nostr_sdk::prelude::*;
 use tokio::sync::mpsc::Sender;
@@ -265,7 +266,7 @@ impl EphemeralPlane {
         signer: Arc<dyn NostrSigner>,
     ) -> Result<Output<EventId>> {
         let event_builder =
-            EventBuilder::new(Kind::MlsKeyPackage, encoded_key_package).tags(tags.to_vec());
+            EventBuilder::new(MLS_KEY_PACKAGE_KIND, encoded_key_package).tags(tags.to_vec());
 
         self.publish_event_builder_with_signer(event_builder, relays, signer)
             .await
@@ -299,6 +300,29 @@ impl EphemeralPlane {
 
         let event_builder =
             EventBuilder::delete(EventDeletionRequest::new().ids(event_ids.iter().copied()));
+
+        self.publish_event_builder_with_signer(event_builder, relays, signer)
+            .await
+    }
+
+    /// Publishes a NIP-09 deletion event with pre-built tags.
+    ///
+    /// Used for coordinate-based deletion of addressable key package events (NIP-33),
+    /// where the tags include both `e` (event ID) and `a` (coordinate) tags.
+    #[perf_instrument("relay")]
+    pub(crate) async fn publish_deletion_with_tags(
+        &self,
+        tags: &[Tag],
+        relays: &[RelayUrl],
+        signer: Arc<dyn NostrSigner>,
+    ) -> Result<Output<EventId>> {
+        if tags.is_empty() {
+            return Err(NostrManagerError::WhitenoiseInstance(
+                "Cannot publish deletion with empty tags list".to_string(),
+            ));
+        }
+
+        let event_builder = EventBuilder::new(Kind::EventDeletion, "").tags(tags.to_vec());
 
         self.publish_event_builder_with_signer(event_builder, relays, signer)
             .await
@@ -665,7 +689,11 @@ impl EphemeralPlane {
     {
         let timestamp_valid_events: Vec<Event> = events
             .into_iter()
-            .filter(|event| event.kind == expected_kind)
+            .filter(|event| {
+                event.kind == expected_kind
+                    || event.kind == MLS_KEY_PACKAGE_KIND_LEGACY
+                        && expected_kind == MLS_KEY_PACKAGE_KIND
+            })
             .filter(is_event_timestamp_valid)
             .collect();
 
@@ -775,10 +803,12 @@ impl EphemeralScope {
         pubkey: PublicKey,
         relays: &[RelayUrl],
     ) -> Result<Option<Event>> {
-        let filter = Filter::new().kind(Kind::MlsKeyPackage).author(pubkey);
+        let filter = Filter::new()
+            .kinds([MLS_KEY_PACKAGE_KIND, MLS_KEY_PACKAGE_KIND_LEGACY])
+            .author(pubkey);
         let events = self.fetch_events_from(relays, filter).await?;
 
-        EphemeralPlane::latest_from_events_with_validation(events, Kind::MlsKeyPackage, |event| {
+        EphemeralPlane::latest_from_events_with_validation(events, MLS_KEY_PACKAGE_KIND, |event| {
             EphemeralPlane::is_key_package_event_semantically_valid(event)
         })
     }
